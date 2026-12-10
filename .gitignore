@@ -1,0 +1,6 @@
+/vendor/
+/node_modules/
+/tests/.cache/
+/tests/bin/php.ini
+.phpunit.result.cache
+composer.phar

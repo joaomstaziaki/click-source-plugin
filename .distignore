@@ -1,0 +1,18 @@
+# Files excluded from the installable zip.
+# `git archive` uses `.gitattributes` `export-ignore` below; this file is the human list.
+# Build (or `npm run zip`): git archive --format=zip --prefix=click-source/ -o ../click-source.zip HEAD
+# The repo is named click-source; the prefix and zip name stay click-source on purpose.
+.git
+.github
+.gitignore
+.gitattributes
+.distignore
+tests
+phpunit.xml.dist
+.wp-env.json
+composer.json
+composer.lock
+package.json
+package-lock.json
+node_modules
+vendor

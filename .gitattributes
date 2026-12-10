@@ -1,0 +1,13 @@
+# git archive honors export-ignore (`.distignore` is documentation only).
+.github export-ignore
+.gitignore export-ignore
+.gitattributes export-ignore
+.distignore export-ignore
+tests export-ignore
+tests/** export-ignore
+phpunit.xml.dist export-ignore
+.wp-env.json export-ignore
+composer.json export-ignore
+composer.lock export-ignore
+package.json export-ignore
+package-lock.json export-ignore

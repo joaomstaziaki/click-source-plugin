@@ -1,0 +1,14 @@
+{
+	"name": "click-source",
+	"private": true,
+	"description": "Dev-only wp-env runner and zip builder for Click Source (installs as click-source). Not shipped in the install zip.",
+	"scripts": {
+		"zip": "git archive --format=zip --prefix=click-source/ -o ../click-source.zip HEAD",
+		"wp-env": "wp-env",
+		"test": "wp-env run tests-cli --env-cwd=wp-content/plugins/click-source vendor/bin/phpunit",
+		"test:install": "wp-env run tests-cli --env-cwd=wp-content/plugins/click-source composer install --no-interaction"
+	},
+	"devDependencies": {
+		"@wordpress/env": "^10.17.0"
+	}
+}
