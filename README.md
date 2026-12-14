@@ -45,11 +45,21 @@ Orders store the **first** touch, the **last** touch, the exact `/go/` link clic
 
 Clicks are only counted for `/go/` links; UTM-only traffic shows "—" in the report's clicks column (use the sending platform's click stats as the denominator there).
 
+## Incoming parameters on `/go/` links (2.0.8)
+
+Ad platforms append their own parameters to the final URL: Google Ads adds `gclid` (or `gbraid` / `wbraid` on iOS) plus `gad_source` / `gad_campaignid`, Meta adds `fbclid`, Microsoft `msclkid`, TikTok `ttclid`. The `/go/` redirect carries them on to the destination, so a `/go/` link can be the final URL of an ad and the platform's tag on the landing page still sees its click ID and can match the purchase conversion.
+
+- **Attribution keys are never forwarded:** `ch`, `md`, `cmp`, `cr`, `src`, `lk`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_content` (and the `click_source_go` rewrite variable). The link stays the only source of Channel / Outreach / Campaign / Execution, so the landing visit merges into the `/go/` touch. Anything else is forwarded, including `utm_term` and `utm_id`, which the plugin does not read. UTMs set in an ad platform's URL-parameters field are therefore dropped; bake the UTMs you want analytics to see into the link's destination URL instead.
+- **Precedence:** the link's own values win, then parameters already baked into the destination URL (they are kept, never replaced), then incoming parameters whose key is not already set.
+- **Limits:** keys `^[A-Za-z0-9_.\-]{1,64}$` only, values up to 512 characters (longer ones are skipped, not cut), at most 20 parameters / 2,000 characters, everything percent-encoded. Forwarded data cannot change the destination host or path. A `/go/` request with no query string produces exactly the same URL as before 2.0.8.
+- **Caching:** per-click IDs make each landing URL unique. If your page cache keys on the query string, add `gclid`, `gbraid`, `wbraid`, `gad_source`, `gad_campaignid`, `fbclid`, `msclkid`, `ttclid` (and any other per-click key you forward) to its ignore / drop-query-string list (LiteSpeed's default list already covers `gclid`, `fbclid` and `utm*`), so landing pages keep being served from cache. The `/go/` request itself does no extra work beyond a few microseconds of string handling.
+- **Google Ads setup:** Admin → Account settings → Auto-tagging must be on (the default) for `gclid` to be appended. Use one `/go/` link per ad group (or per Performance Max asset group) as the final URL, and one per sitelink, since Google rejects sitelinks that share a URL. Check: open `/go/<slug>/?gclid=TEST123` in a private window; the landing page's address bar should show `gclid=TEST123` next to the link's `cmp=…`, and DevTools → Application → Cookies should show `_gcl_aw` containing `TEST123`.
+
 ## Organizing and creating links
 
 - **Nested groups:** the main Click Source → All Links page is a group-first browser: expand nested groups to reveal child groups and individual links. Assigning a link to a nested group automatically includes it in every parent group. On Add or Edit Link, **+ Add New Link Group** can create the parent at the same time: choose "＋ Add new…" in Parent link group and type the new parent name. Select loaded links and use Quick group assignment without opening their editors; each row can also move a live link to draft after confirmation. Click Source → Groups manages the hierarchy, and the original flat management table remains available in a collapsed section.
 - **Copy links:** use Copy beneath one tracking link, or select several links and choose “Copy tracking links” from Bulk actions. Copies are drafts and retain destination, attribution dimensions, and groups without inheriting click history.
-- **Bulk Create Outreach:** creates up to 100 links in one group. Choose shared Channel, Campaign, Outreach, destination, and publish/draft status, then enter a title, URL stub, and globally unique Execution for every link. The group can be existing or newly created beneath another group.
+- **Bulk Create Outreach:** creates up to 100 links in one group. Choose shared Channel, Campaign, Outreach, a default destination, and publish/draft status, then enter a title, URL stub, globally unique Execution, and (optionally) a per-link Destination URL for every row. A row with its own destination uses it; a blank one uses the default (2.0.8). The group can be existing or newly created beneath another group.
 
 ## When does an order count as a conversion?
 
@@ -87,7 +97,7 @@ Rollout:
 1. Deploy the edge service without changing public routing; verify loopback health with a synthetic canary link.
 2. Configure the plugin with both flags false, then enable sync only. Wait for catalogue reconciliation and a successful import; resolve any retries.
 3. Route one real WordPress-created canary link directly to the edge service. Test HTTPS cookie acceptance, pending-before-linked order, counts/imports, disabled/unknown links and checkout attribution. Synthetic canaries alone do not prove order attribution. Do not load-test production.
-4. Expand to all of `/go/*` after the canary passes, then set `CLICK_SOURCE_EDGE_REDIRECTS_ENABLED=true` to disable the origin PHP handler.
+4. Expand to all of `/go/*` after the canary passes, then set `CLICK_SOURCE_EDGE_REDIRECTS_ENABLED=true` to disable the origin PHP handler. **Before this step, the edge service must forward incoming query parameters the same way the PHP handler does since 2.0.8** (see "Incoming parameters on `/go/` links": drop the attribution keys, keep destination parameters, same limits). Otherwise ad click IDs such as `gclid` are lost the day routing flips and ad-platform conversion matching breaks.
 
 The plugin redirect flag controls only PHP, not the edge service or public routing. Give the edge service its own kill switch; when its redirects are off it should return 503 rather than silently assuming a PHP fallback. Roll back to a known-good edge release or a separately prepared static map, not campaign traffic through WordPress.
 
