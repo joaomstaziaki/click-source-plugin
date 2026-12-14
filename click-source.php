@@ -35,10 +35,12 @@ const CLICK_SOURCE_SCHEMA_INSTALL_MAX = 5;
 const CLICK_SOURCE_GO_REWRITE_VERSION = '1.16.1';
 /**
  * Incoming /go/ query parameters that are never forwarded to the destination.
- * Attribution comes only from the link itself (2.0.8); forwarding any of these
- * would let a landing-page touch diverge from the /go/ touch and steal credit.
+ * Attribution comes only from the link itself (2.0.8): a forwarded ch / md /
+ * cmp / cr would fill a field the link left blank and steal credit. UTMs are
+ * forwarded (GA4 reads them); the landing capture ignores UTMs whenever a
+ * ch-style key is present, see click_source_attrib_touch_from_query().
  */
-const CLICK_SOURCE_GO_DROP_PARAMS = [ 'ch', 'md', 'cmp', 'cr', 'src', 'lk', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'click_source_go' ];
+const CLICK_SOURCE_GO_DROP_PARAMS = [ 'ch', 'md', 'cmp', 'cr', 'src', 'lk', 'click_source_go' ];
 const CLICK_SOURCE_GO_FORWARD_MAX_PARAMS = 20;
 const CLICK_SOURCE_GO_FORWARD_MAX_VALUE_CHARS = 512;
 const CLICK_SOURCE_GO_FORWARD_MAX_TOTAL_CHARS = 2000;
@@ -956,19 +958,34 @@ function click_source_attrib_record_touch( $touch ) {
  *      3 parts: channel.campaign.execution (legacy)
  *      2 parts: channel.campaign
  *      1 part:  campaign
+ *
+ *    2.0.8: when any of ch / md / cmp / cr is present, UTMs are ignored
+ *    entirely. A /go/ redirect carries the link's own values plus whatever
+ *    UTMs the visitor brought (forwarded for GA4); a link with a blank field
+ *    must stay blank rather than be filled from a UTM, or the landing touch
+ *    would differ from the /go/ touch and take last-touch credit from it.
+ *    UTMs still work on their own when no ch-style key is on the URL.
+ *
+ * @param array $params Raw query values (already unslashed), e.g. $_GET.
+ * @return array Touch with any of ch / md / cmp / cr, empty when none.
  */
-add_action( 'init', function () {
-	click_source_attrib_flush_pending();
-
-	$get = static function ( $key ) {
-		return isset( $_GET[ $key ] ) ? sanitize_text_field( wp_unslash( $_GET[ $key ] ) ) : '';
+function click_source_attrib_touch_from_query( $params ) {
+	$params = is_array( $params ) ? $params : [];
+	$get    = static function ( $key ) use ( $params ) {
+		return isset( $params[ $key ] ) && is_scalar( $params[ $key ] ) ? sanitize_text_field( (string) $params[ $key ] ) : '';
 	};
 
-	$touch = array_filter( [
-		'ch'  => $get( 'ch' ) ?: $get( 'utm_source' ),
-		'md'  => $get( 'md' ) ?: $get( 'utm_medium' ),
-		'cmp' => $get( 'cmp' ) ?: $get( 'utm_campaign' ),
-		'cr'  => $get( 'cr' ) ?: $get( 'utm_content' ),
+	$own = array_filter( [
+		'ch'  => $get( 'ch' ),
+		'md'  => $get( 'md' ),
+		'cmp' => $get( 'cmp' ),
+		'cr'  => $get( 'cr' ),
+	] );
+	$touch = $own ? $own : array_filter( [
+		'ch'  => $get( 'utm_source' ),
+		'md'  => $get( 'utm_medium' ),
+		'cmp' => $get( 'utm_campaign' ),
+		'cr'  => $get( 'utm_content' ),
 	] );
 	if ( ! $touch && $get( 'src' ) ) {
 		$parts = explode( '.', $get( 'src' ) );
@@ -984,6 +1001,13 @@ add_action( 'init', function () {
 		}
 		$touch = array_filter( $touch );
 	}
+	return $touch;
+}
+
+add_action( 'init', function () {
+	click_source_attrib_flush_pending();
+
+	$touch = click_source_attrib_touch_from_query( wp_unslash( $_GET ) );
 	if ( ! $touch ) {
 		return;
 	}
@@ -1006,7 +1030,7 @@ add_action( 'wp_footer', function () {
 	$domain_attr   = wp_json_encode( $cookie_domain ? '; Domain=' . $cookie_domain : '' );
 	$nonce         = preg_replace( '/[^A-Za-z0-9+\/_=-]/', '', (string) apply_filters( 'click_source_script_nonce', '' ) );
 	$nonce_attr    = $nonce ? ' nonce="' . esc_attr( $nonce ) . '"' : '';
-	echo '<script' . $nonce_attr . '>(function(){try{var p=new URLSearchParams(location.search),g=function(a,b){return (p.get(a)||p.get(b)||"").trim().slice(0,100)},t={ch:g("ch","utm_source"),md:g("md","utm_medium"),cmp:g("cmp","utm_campaign"),cr:g("cr","utm_content")};if(!t.ch&&!t.md&&!t.cmp&&!t.cr){var s=(p.get("src")||"").trim(),a=s.split(".");if(a.length>=4){t={ch:a[0],md:a[1],cmp:a[2],cr:a[3]};}else if(a.length===3){t={ch:a[0],cmp:a[1],cr:a[2]};}else if(a.length===2){t={ch:a[0],cmp:a[1]};}else if(s){t={cmp:s};}else{return;}}Object.keys(t).forEach(function(k){t[k]=String(t[k]||"").trim().slice(0,100);if(!t[k]){delete t[k];}});t.time=new Date().toISOString().slice(0,16).replace("T"," ");var n=' . $pending_name . ',m=document.cookie.match(new RegExp("(?:^|; )"+n.replace(/[.$?*|{}()[\\]\\\\/+^]/g,"\\\\$&")+"=([^;]*)")),j=[];if(m){try{j=JSON.parse(decodeURIComponent(m[1]));if(!Array.isArray(j)){j=[];}}catch(e){j=[];}}var f=function(x){return ["ch","md","cmp","cr","lk"].map(function(k){return x&&x[k]||"";}).join("|")};if(!j.length||f(j[j.length-1])!==f(t)){j.push(t);}j=j.slice(-10);var v=encodeURIComponent(JSON.stringify(j));while(v.length>' . $max_bytes . '){if(j.length>1){j.shift();}else{var changed=false;["ch","md","cmp","cr","lk"].forEach(function(k){if(t[k]&&t[k].length>1){t[k]=t[k].slice(0,Math.max(1,Math.floor(t[k].length/2)));changed=true;}});if(!changed){return;}j=[t];}v=encodeURIComponent(JSON.stringify(j));}document.cookie=n+"="+v+"; Max-Age=' . $max_age . '; Path=/; SameSite=Lax"+' . $domain_attr . '+(location.protocol==="https:"?"; Secure":"");}catch(e){}})();</script>';
+	echo '<script' . $nonce_attr . '>(function(){try{var p=new URLSearchParams(location.search),g=function(a){return (p.get(a)||"").trim().slice(0,100)},t={ch:g("ch"),md:g("md"),cmp:g("cmp"),cr:g("cr")};if(!t.ch&&!t.md&&!t.cmp&&!t.cr){t={ch:g("utm_source"),md:g("utm_medium"),cmp:g("utm_campaign"),cr:g("utm_content")};}if(!t.ch&&!t.md&&!t.cmp&&!t.cr){var s=(p.get("src")||"").trim(),a=s.split(".");if(a.length>=4){t={ch:a[0],md:a[1],cmp:a[2],cr:a[3]};}else if(a.length===3){t={ch:a[0],cmp:a[1],cr:a[2]};}else if(a.length===2){t={ch:a[0],cmp:a[1]};}else if(s){t={cmp:s};}else{return;}}Object.keys(t).forEach(function(k){t[k]=String(t[k]||"").trim().slice(0,100);if(!t[k]){delete t[k];}});t.time=new Date().toISOString().slice(0,16).replace("T"," ");var n=' . $pending_name . ',m=document.cookie.match(new RegExp("(?:^|; )"+n.replace(/[.$?*|{}()[\\]\\\\/+^]/g,"\\\\$&")+"=([^;]*)")),j=[];if(m){try{j=JSON.parse(decodeURIComponent(m[1]));if(!Array.isArray(j)){j=[];}}catch(e){j=[];}}var f=function(x){return ["ch","md","cmp","cr","lk"].map(function(k){return x&&x[k]||"";}).join("|")};if(!j.length||f(j[j.length-1])!==f(t)){j.push(t);}j=j.slice(-10);var v=encodeURIComponent(JSON.stringify(j));while(v.length>' . $max_bytes . '){if(j.length>1){j.shift();}else{var changed=false;["ch","md","cmp","cr","lk"].forEach(function(k){if(t[k]&&t[k].length>1){t[k]=t[k].slice(0,Math.max(1,Math.floor(t[k].length/2)));changed=true;}});if(!changed){return;}j=[t];}v=encodeURIComponent(JSON.stringify(j));}document.cookie=n+"="+v+"; Max-Age=' . $max_age . '; Path=/; SameSite=Lax"+' . $domain_attr . '+(location.protocol==="https:"?"; Secure":"");}catch(e){}})();</script>';
 }, 100 );
 
 /**
