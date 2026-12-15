@@ -1,5 +1,12 @@
 # Changelog — Click Source
 
+## 2.0.8 — 2026-12-14
+- `/go/` forwards incoming query params (`gclid`, `fbclid`, `utm_*`, …) to the destination, so a `/go/` link can be an ad's final URL. `ch`, `md`, `cmp`, `cr`, `src`, `lk`, `click_source_go` are never forwarded; link values win. See README "Incoming parameters on `/go/` links".
+- UTMs are ignored when any of `ch` / `md` / `cmp` / `cr` is on the URL. `?cmp=x&utm_medium=cpc` now records only `cmp`.
+- Bulk Create Outreach: optional per-row Destination URL; blank rows use the default.
+- Pre-release fix: keys with a trailing newline, or that fold to a dropped key (`click.source.go`), are no longer forwarded.
+- No stored data changes. If an edge redirect service handles `/go/*`, deploy this version before it starts forwarding parameters (README, rollout step 4).
+
 ## 2.0.7 — 2026-12-05
 - Add Link field order: URL stub, destination, Channel, Campaign, Medium, Execution.
 - "＋ Add new…" is at the top of the Channel, Campaign, and Medium menus.

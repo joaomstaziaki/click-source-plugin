@@ -3,7 +3,7 @@
  * Plugin Name: Click Source
  * Plugin URI: https://github.com/joaomstaziaki/click-source-plugin
  * Description: Campaign tracking links with click counts, multi-touch attribution cookies, and WooCommerce order attribution. Every touch records channel / medium / campaign / execution; orders record first touch, last touch, and the full journey.
- * Version: 2.0.7
+ * Version: 2.0.8
  * Author: João Matheus Staziaki
  * Author URI: https://github.com/joaomstaziaki
  * License: GPL-2.0-or-later
@@ -33,6 +33,17 @@ const CLICK_SOURCE_CLICK_DRAIN_MAX = 10;
 const CLICK_SOURCE_AUDIENCE_PURGE_BATCH = 2000;
 const CLICK_SOURCE_SCHEMA_INSTALL_MAX = 5;
 const CLICK_SOURCE_GO_REWRITE_VERSION = '1.16.1';
+/**
+ * Incoming /go/ query parameters that are never forwarded to the destination.
+ * Attribution comes only from the link itself (2.0.8): a forwarded ch / md /
+ * cmp / cr would fill a field the link left blank and steal credit. UTMs are
+ * forwarded (GA4 reads them); the landing capture ignores UTMs whenever a
+ * ch-style key is present, see click_source_attrib_touch_from_query().
+ */
+const CLICK_SOURCE_GO_DROP_PARAMS = [ 'ch', 'md', 'cmp', 'cr', 'src', 'lk', 'click_source_go' ];
+const CLICK_SOURCE_GO_FORWARD_MAX_PARAMS = 20;
+const CLICK_SOURCE_GO_FORWARD_MAX_VALUE_CHARS = 512;
+const CLICK_SOURCE_GO_FORWARD_MAX_TOTAL_CHARS = 2000;
 const CLICK_SOURCE_AS_GROUP = 'click-source';
 const CLICK_SOURCE_SCHEMA_VERSION = '2.0.0';
 
@@ -947,19 +958,34 @@ function click_source_attrib_record_touch( $touch ) {
  *      3 parts: channel.campaign.execution (legacy)
  *      2 parts: channel.campaign
  *      1 part:  campaign
+ *
+ *    2.0.8: when any of ch / md / cmp / cr is present, UTMs are ignored
+ *    entirely. A /go/ redirect carries the link's own values plus whatever
+ *    UTMs the visitor brought (forwarded for GA4); a link with a blank field
+ *    must stay blank rather than be filled from a UTM, or the landing touch
+ *    would differ from the /go/ touch and take last-touch credit from it.
+ *    UTMs still work on their own when no ch-style key is on the URL.
+ *
+ * @param array $params Raw query values (already unslashed), e.g. $_GET.
+ * @return array Touch with any of ch / md / cmp / cr, empty when none.
  */
-add_action( 'init', function () {
-	click_source_attrib_flush_pending();
-
-	$get = static function ( $key ) {
-		return isset( $_GET[ $key ] ) ? sanitize_text_field( wp_unslash( $_GET[ $key ] ) ) : '';
+function click_source_attrib_touch_from_query( $params ) {
+	$params = is_array( $params ) ? $params : [];
+	$get    = static function ( $key ) use ( $params ) {
+		return isset( $params[ $key ] ) && is_scalar( $params[ $key ] ) ? sanitize_text_field( (string) $params[ $key ] ) : '';
 	};
 
-	$touch = array_filter( [
-		'ch'  => $get( 'ch' ) ?: $get( 'utm_source' ),
-		'md'  => $get( 'md' ) ?: $get( 'utm_medium' ),
-		'cmp' => $get( 'cmp' ) ?: $get( 'utm_campaign' ),
-		'cr'  => $get( 'cr' ) ?: $get( 'utm_content' ),
+	$own = array_filter( [
+		'ch'  => $get( 'ch' ),
+		'md'  => $get( 'md' ),
+		'cmp' => $get( 'cmp' ),
+		'cr'  => $get( 'cr' ),
+	] );
+	$touch = $own ? $own : array_filter( [
+		'ch'  => $get( 'utm_source' ),
+		'md'  => $get( 'utm_medium' ),
+		'cmp' => $get( 'utm_campaign' ),
+		'cr'  => $get( 'utm_content' ),
 	] );
 	if ( ! $touch && $get( 'src' ) ) {
 		$parts = explode( '.', $get( 'src' ) );
@@ -975,6 +1001,13 @@ add_action( 'init', function () {
 		}
 		$touch = array_filter( $touch );
 	}
+	return $touch;
+}
+
+add_action( 'init', function () {
+	click_source_attrib_flush_pending();
+
+	$touch = click_source_attrib_touch_from_query( wp_unslash( $_GET ) );
 	if ( ! $touch ) {
 		return;
 	}
@@ -997,7 +1030,7 @@ add_action( 'wp_footer', function () {
 	$domain_attr   = wp_json_encode( $cookie_domain ? '; Domain=' . $cookie_domain : '' );
 	$nonce         = preg_replace( '/[^A-Za-z0-9+\/_=-]/', '', (string) apply_filters( 'click_source_script_nonce', '' ) );
 	$nonce_attr    = $nonce ? ' nonce="' . esc_attr( $nonce ) . '"' : '';
-	echo '<script' . $nonce_attr . '>(function(){try{var p=new URLSearchParams(location.search),g=function(a,b){return (p.get(a)||p.get(b)||"").trim().slice(0,100)},t={ch:g("ch","utm_source"),md:g("md","utm_medium"),cmp:g("cmp","utm_campaign"),cr:g("cr","utm_content")};if(!t.ch&&!t.md&&!t.cmp&&!t.cr){var s=(p.get("src")||"").trim(),a=s.split(".");if(a.length>=4){t={ch:a[0],md:a[1],cmp:a[2],cr:a[3]};}else if(a.length===3){t={ch:a[0],cmp:a[1],cr:a[2]};}else if(a.length===2){t={ch:a[0],cmp:a[1]};}else if(s){t={cmp:s};}else{return;}}Object.keys(t).forEach(function(k){t[k]=String(t[k]||"").trim().slice(0,100);if(!t[k]){delete t[k];}});t.time=new Date().toISOString().slice(0,16).replace("T"," ");var n=' . $pending_name . ',m=document.cookie.match(new RegExp("(?:^|; )"+n.replace(/[.$?*|{}()[\\]\\\\/+^]/g,"\\\\$&")+"=([^;]*)")),j=[];if(m){try{j=JSON.parse(decodeURIComponent(m[1]));if(!Array.isArray(j)){j=[];}}catch(e){j=[];}}var f=function(x){return ["ch","md","cmp","cr","lk"].map(function(k){return x&&x[k]||"";}).join("|")};if(!j.length||f(j[j.length-1])!==f(t)){j.push(t);}j=j.slice(-10);var v=encodeURIComponent(JSON.stringify(j));while(v.length>' . $max_bytes . '){if(j.length>1){j.shift();}else{var changed=false;["ch","md","cmp","cr","lk"].forEach(function(k){if(t[k]&&t[k].length>1){t[k]=t[k].slice(0,Math.max(1,Math.floor(t[k].length/2)));changed=true;}});if(!changed){return;}j=[t];}v=encodeURIComponent(JSON.stringify(j));}document.cookie=n+"="+v+"; Max-Age=' . $max_age . '; Path=/; SameSite=Lax"+' . $domain_attr . '+(location.protocol==="https:"?"; Secure":"");}catch(e){}})();</script>';
+	echo '<script' . $nonce_attr . '>(function(){try{var p=new URLSearchParams(location.search),g=function(a){return (p.get(a)||"").trim().slice(0,100)},t={ch:g("ch"),md:g("md"),cmp:g("cmp"),cr:g("cr")};if(!t.ch&&!t.md&&!t.cmp&&!t.cr){t={ch:g("utm_source"),md:g("utm_medium"),cmp:g("utm_campaign"),cr:g("utm_content")};}if(!t.ch&&!t.md&&!t.cmp&&!t.cr){var s=(p.get("src")||"").trim(),a=s.split(".");if(a.length>=4){t={ch:a[0],md:a[1],cmp:a[2],cr:a[3]};}else if(a.length===3){t={ch:a[0],cmp:a[1],cr:a[2]};}else if(a.length===2){t={ch:a[0],cmp:a[1]};}else if(s){t={cmp:s};}else{return;}}Object.keys(t).forEach(function(k){t[k]=String(t[k]||"").trim().slice(0,100);if(!t[k]){delete t[k];}});t.time=new Date().toISOString().slice(0,16).replace("T"," ");var n=' . $pending_name . ',m=document.cookie.match(new RegExp("(?:^|; )"+n.replace(/[.$?*|{}()[\\]\\\\/+^]/g,"\\\\$&")+"=([^;]*)")),j=[];if(m){try{j=JSON.parse(decodeURIComponent(m[1]));if(!Array.isArray(j)){j=[];}}catch(e){j=[];}}var f=function(x){return ["ch","md","cmp","cr","lk"].map(function(k){return x&&x[k]||"";}).join("|")};if(!j.length||f(j[j.length-1])!==f(t)){j.push(t);}j=j.slice(-10);var v=encodeURIComponent(JSON.stringify(j));while(v.length>' . $max_bytes . '){if(j.length>1){j.shift();}else{var changed=false;["ch","md","cmp","cr","lk"].forEach(function(k){if(t[k]&&t[k].length>1){t[k]=t[k].slice(0,Math.max(1,Math.floor(t[k].length/2)));changed=true;}});if(!changed){return;}j=[t];}v=encodeURIComponent(JSON.stringify(j));}document.cookie=n+"="+v+"; Max-Age=' . $max_age . '; Path=/; SameSite=Lax"+' . $domain_attr . '+(location.protocol==="https:"?"; Secure":"");}catch(e){}})();</script>';
 }, 100 );
 
 /**
@@ -4213,6 +4246,123 @@ function click_source_maybe_handle_go_early() {
 	click_source_handle_go_request();
 }
 
+/**
+ * Parse the raw query string of a /go/ request into the parameters that may
+ * ride along to the destination (2.0.8). Pure string work: no DB, no HTTP.
+ *
+ * Takes the raw string (from REQUEST_URI) rather than $_GET so that params a
+ * web-server rewrite injects (e.g. nginx `?q=/go/slug/`) are never forwarded,
+ * keys keep their exact spelling (PHP mangles `.`/`[]` in $_GET), and the
+ * early plugins_loaded handler and the template_redirect fallback see the
+ * same bytes regardless of wp_magic_quotes().
+ *
+ * Rules: key must match ^[A-Za-z0-9_.\-]{1,64}$ with no trailing newline (so
+ * `gclid[]` and `ch%0A` are skipped), attribution keys in CLICK_SOURCE_GO_DROP_PARAMS
+ * are skipped (case-insensitive, compared after folding `.`/space to `_` the
+ * way PHP builds $_GET, so `click.source.go` is dropped like `click_source_go`),
+ * values with control bytes or longer than CLICK_SOURCE_GO_FORWARD_MAX_VALUE_CHARS
+ * are skipped rather than truncated (a cut click ID is useless), and the first
+ * occurrence of a repeated key wins.
+ *
+ * @param string $query Raw query string, with or without the leading "?".
+ * @return array<string,string> Decoded key => value, in request order.
+ */
+function click_source_go_forward_params( $query ) {
+	if ( ! is_string( $query ) ) {
+		return [];
+	}
+	$query = ltrim( $query, '?' );
+	if ( '' === $query ) {
+		return [];
+	}
+	$drop = array_map( 'strtolower', CLICK_SOURCE_GO_DROP_PARAMS );
+	$out  = [];
+	foreach ( explode( '&', $query ) as $pair ) {
+		if ( '' === $pair ) {
+			continue;
+		}
+		$eq    = strpos( $pair, '=' );
+		$key   = urldecode( false === $eq ? $pair : substr( $pair, 0, $eq ) );
+		$value = false === $eq ? '' : urldecode( substr( $pair, $eq + 1 ) );
+		// /D: "$" must not match before a trailing "\n". Without it "ch\n" passes,
+		// misses the drop list, and wp_sanitize_redirect() strips the %0A so the
+		// landing page sees a plain "ch=" that overrides the link's own value.
+		if ( ! preg_match( '/^[A-Za-z0-9_.\-]{1,64}$/D', $key ) ) {
+			continue;
+		}
+		// Compare the key the way PHP will spell it in $_GET on the landing page
+		// ("." and " " fold to "_"): "click.source.go" would otherwise be forwarded,
+		// arrive as the public click_source_go query var, re-trigger the /go/ handler
+		// and loop, counting a click per hop.
+		$folded = strtolower( strtr( $key, '. ', '__' ) );
+		if ( isset( $out[ $key ] ) || in_array( $folded, $drop, true ) ) {
+			continue;
+		}
+		if ( strlen( $value ) > CLICK_SOURCE_GO_FORWARD_MAX_VALUE_CHARS || preg_match( '/[\x00-\x1F\x7F]/', $value ) ) {
+			continue;
+		}
+		$out[ $key ] = $value;
+	}
+	return $out;
+}
+
+/**
+ * Build the final /go/ Location URL (2.0.8).
+ *
+ * Precedence: the link's own ch/md/cmp/cr always win (same add_query_arg call
+ * as every release before 2.0.8, so a request with no query string produces a
+ * byte-identical URL); parameters already present on the destination are kept
+ * and never replaced; filtered incoming parameters are appended only when
+ * their key is not already set. At most CLICK_SOURCE_GO_FORWARD_MAX_PARAMS are
+ * appended and the appended text is capped at
+ * CLICK_SOURCE_GO_FORWARD_MAX_TOTAL_CHARS; anything past either limit is dropped.
+ * Keys and values are rawurlencoded, so nothing forwarded can alter the host
+ * or path; wp_safe_redirect still validates the destination host.
+ *
+ * @param string $dest      Destination URL (already looped/validated by the handler).
+ * @param array  $link_args Link's own attribution args (ch/md/cmp/cr).
+ * @param string $query     Raw incoming query string.
+ * @return string
+ */
+function click_source_go_redirect_url( $dest, $link_args, $query = '' ) {
+	$url     = add_query_arg( (array) $link_args, (string) $dest );
+	$forward = click_source_go_forward_params( $query );
+	if ( ! $forward ) {
+		return $url;
+	}
+	$fragment = '';
+	$hash     = strpos( $url, '#' );
+	if ( false !== $hash ) {
+		$fragment = substr( $url, $hash );
+		$url      = substr( $url, 0, $hash );
+	}
+	$existing = [];
+	$current  = (string) wp_parse_url( $url, PHP_URL_QUERY );
+	if ( '' !== $current ) {
+		wp_parse_str( $current, $existing );
+	}
+	$pairs = [];
+	$total = 0;
+	foreach ( $forward as $key => $value ) {
+		$key = (string) $key;
+		// parse_str() folds "." and " " in keys to "_"; compare the same way so an
+		// incoming key can never shadow a destination/link param on the landing page.
+		if ( isset( $existing[ strtr( $key, '. ', '__' ) ] ) ) {
+			continue;
+		}
+		$pair = rawurlencode( $key ) . '=' . rawurlencode( $value );
+		if ( count( $pairs ) >= CLICK_SOURCE_GO_FORWARD_MAX_PARAMS || $total + strlen( $pair ) + 1 > CLICK_SOURCE_GO_FORWARD_MAX_TOTAL_CHARS ) {
+			break;
+		}
+		$pairs[] = $pair;
+		$total  += strlen( $pair ) + 1;
+	}
+	if ( ! $pairs ) {
+		return $url . $fragment;
+	}
+	return $url . ( false === strpos( $url, '?' ) ? '?' : '&' ) . implode( '&', $pairs ) . $fragment;
+}
+
 function click_source_handle_go_request() {
 	if ( ! empty( $GLOBALS['click_source_go_handled'] ) ) {
 		return;
@@ -4253,7 +4403,11 @@ function click_source_handle_go_request() {
 	// any plain link — the cookie is already waiting for checkout.
 	click_source_attrib_record_touch( array_merge( $args, [ 'lk' => $slug ] ) );
 	$GLOBALS['click_source_in_go_redirect'] = true;
-	wp_safe_redirect( add_query_arg( $args, $dest ), 302 );
+	// 2.0.8: carry the visitor's own query params (gclid, gbraid, wbraid, fbclid…)
+	// on to the destination so ad platforms can match the conversion. Attribution
+	// keys are never forwarded; the link stays the only source of ch/md/cmp/cr.
+	$incoming = (string) wp_parse_url( (string) ( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_QUERY );
+	wp_safe_redirect( click_source_go_redirect_url( $dest, $args, $incoming ), 302 );
 	exit;
 }
 
@@ -5233,7 +5387,7 @@ function click_source_render_bulk_outreach() {
 	}
 	$error = isset( $_GET['bulk_error'] ) ? sanitize_text_field( wp_unslash( $_GET['bulk_error'] ) ) : '';
 	echo '<div class="wrap"><h1>Bulk Create Outreach</h1>';
-	echo '<p>Create several links in one nested group with shared Channel, Campaign, Outreach, and destination settings.</p>';
+	echo '<p>Create several links in one nested group with shared Channel, Campaign, and Outreach. The destination can be set once for the whole outreach, per execution, or both (row overrides default).</p>';
 	if ( $error ) {
 		echo '<div class="notice notice-error"><p>' . esc_html( $error ) . '</p></div>';
 	}
@@ -5247,7 +5401,7 @@ function click_source_render_bulk_outreach() {
 	click_source_bulk_outreach_dropdown( 'bulk_campaign', 'Campaign', '_click_source_cmp' );
 	click_source_bulk_outreach_dropdown( 'bulk_medium', 'Outreach', '_click_source_md' );
 	echo '</div>';
-	echo '<p><label><strong>Destination URL *</strong><br><input type="url" name="bulk_destination" required value="' . esc_attr( home_url( '/shop/' ) ) . '" style="width:100%"></label></p>';
+	echo '<p><label><strong>Default destination URL</strong><br><input type="url" name="bulk_destination" value="' . esc_attr( home_url( '/shop/' ) ) . '" style="width:100%"></label><br><span style="color:#646970">Used by every link below that leaves its own Destination URL blank. Required unless each row sets one.</span></p>';
 	echo '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">';
 	echo '<p><label><strong>Existing nested group</strong><br>';
 	wp_dropdown_categories( [
@@ -5275,15 +5429,17 @@ function click_source_render_bulk_outreach() {
 	echo '</div>';
 	echo '<p style="color:#646970">Choose an existing group, or enter a new group name and optionally nest it under a parent. Every link below will be assigned to that group.</p>';
 	echo '<h2>Links</h2>';
-	echo '<table class="widefat striped" id="click-source-bulk-links"><thead><tr><th>Link title *</th><th>URL stub *</th><th>Execution *</th><th style="width:48px"></th></tr></thead><tbody>';
+	echo '<p style="color:#646970">Destination URL per row is optional; a blank row uses the default destination above.</p>';
+	$row_html = '<tr><td><input type="text" name="bulk_title[]" maxlength="191" required style="width:100%"></td><td><input type="text" name="bulk_slug[]" maxlength="191" required style="width:100%"></td><td><input type="text" name="bulk_execution[]" maxlength="191" required style="width:100%"></td><td><input type="url" name="bulk_destination_row[]" placeholder="default" style="width:100%"></td><td><button type="button" class="button click-source-remove-row" aria-label="Remove row">&times;</button></td></tr>';
+	echo '<table class="widefat striped" id="click-source-bulk-links"><thead><tr><th>Link title *</th><th>URL stub *</th><th>Execution *</th><th>Destination URL</th><th style="width:48px"></th></tr></thead><tbody>';
 	for ( $i = 0; $i < 3; $i++ ) {
-		echo '<tr><td><input type="text" name="bulk_title[]" maxlength="191" required style="width:100%"></td><td><input type="text" name="bulk_slug[]" maxlength="191" required style="width:100%"></td><td><input type="text" name="bulk_execution[]" maxlength="191" required style="width:100%"></td><td><button type="button" class="button click-source-remove-row" aria-label="Remove row">&times;</button></td></tr>';
+		echo $row_html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- static markup.
 	}
 	echo '</tbody></table>';
 	echo '<p><button type="button" class="button" id="click-source-add-row">Add another link</button></p>';
 	echo '<p><button type="submit" class="button button-primary">Create outreach links</button></p>';
 	echo '</div></form>';
-	echo '<template id="click-source-bulk-row"><tr><td><input type="text" name="bulk_title[]" maxlength="191" required style="width:100%"></td><td><input type="text" name="bulk_slug[]" maxlength="191" required style="width:100%"></td><td><input type="text" name="bulk_execution[]" maxlength="191" required style="width:100%"></td><td><button type="button" class="button click-source-remove-row" aria-label="Remove row">&times;</button></td></tr></template>';
+	echo '<template id="click-source-bulk-row">' . $row_html . '</template>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- static markup.
 	echo '<script>
 	document.querySelectorAll(".click-source-bulk-dd").forEach(function(select){
 		var input=select.parentNode.querySelector("input[type=text]");
@@ -5339,11 +5495,11 @@ add_action( 'admin_post_click_source_bulk_create_outreach', function () {
 	if ( 'publish' === $status && ! current_user_can( $post_type->cap->publish_posts ) ) {
 		wp_die( 'You cannot publish links.' );
 	}
-	if ( ! $channel || ! $campaign || ! $medium || ! $dest ) {
-		click_source_bulk_outreach_error( 'Channel, Campaign, Outreach, and Destination URL are required.' );
+	if ( ! $channel || ! $campaign || ! $medium ) {
+		click_source_bulk_outreach_error( 'Channel, Campaign, and Outreach are required.' );
 	}
-	if ( click_source_dest_targets_go( $dest ) ) {
-		click_source_bulk_outreach_error( 'Destination cannot be a /go/ tracking URL — that would redirect in a loop.' );
+	if ( $dest && click_source_dest_targets_go( $dest ) ) {
+		click_source_bulk_outreach_error( 'Default destination cannot be a /go/ tracking URL — that would redirect in a loop.' );
 	}
 
 	$group_id  = absint( $_POST['bulk_group_id'] ?? 0 );
@@ -5374,6 +5530,7 @@ add_action( 'admin_post_click_source_bulk_create_outreach', function () {
 	$titles     = array_values( (array) wp_unslash( $_POST['bulk_title'] ?? [] ) );
 	$slugs      = array_values( (array) wp_unslash( $_POST['bulk_slug'] ?? [] ) );
 	$executions = array_values( (array) wp_unslash( $_POST['bulk_execution'] ?? [] ) );
+	$row_dests  = array_values( (array) wp_unslash( $_POST['bulk_destination_row'] ?? [] ) );
 	$count      = min( 100, count( $titles ), count( $slugs ), count( $executions ) );
 	if ( ! $count ) {
 		click_source_bulk_outreach_error( 'Add at least one link.' );
@@ -5391,14 +5548,25 @@ add_action( 'admin_post_click_source_bulk_create_outreach', function () {
 			click_source_bulk_outreach_error( 'Each Execution must be globally unique. "' . $execution . '" is already used.' );
 		}
 		$seen_executions[ $execution ] = true;
-		$rows[] = [ 'title' => $title, 'slug' => $slug, 'execution' => $execution ];
+		// Per-execution destination (2.0.8); blank falls back to the shared default.
+		$row_dest = is_scalar( $row_dests[ $i ] ?? null ) ? esc_url_raw( trim( (string) $row_dests[ $i ] ) ) : '';
+		if ( ! $row_dest ) {
+			$row_dest = $dest;
+		}
+		if ( ! $row_dest ) {
+			click_source_bulk_outreach_error( 'Row "' . $title . '" has no Destination URL and no default destination is set.' );
+		}
+		if ( click_source_dest_targets_go( $row_dest ) ) {
+			click_source_bulk_outreach_error( 'Row "' . $title . '": destination cannot be a /go/ tracking URL — that would redirect in a loop.' );
+		}
+		$rows[] = [ 'title' => $title, 'slug' => $slug, 'execution' => $execution, 'dest' => $row_dest ];
 	}
 
 	$created = 0;
 	$failed  = 0;
 	foreach ( $rows as $row ) {
 		$meta_values = array(
-			'_click_source_dest' => $dest,
+			'_click_source_dest' => $row['dest'],
 			'_click_source_ch'   => $channel,
 			'_click_source_md'   => $medium,
 			'_click_source_cmp'  => $campaign,
