@@ -100,6 +100,28 @@ class Test_Click_Source_Go_Passthrough extends WP_UnitTestCase {
 		$this->assertSame( [ 'ok' => '1' ], $params );
 	}
 
+	public function test_attribution_key_with_trailing_newline_is_dropped() {
+		// "ch\n" used to pass the key regex ("$" matches before a final newline),
+		// miss the drop list, and wp_sanitize_redirect() then stripped the %0A,
+		// leaving a bare ch= on the landing URL that overrode the link's value.
+		$this->assertSame( [], click_source_go_forward_params( 'ch%0A=bad&md%0A=bad&click_source_go%0A=slug&gclid%0A=x' ) );
+		$url = click_source_go_redirect_url( $this->dest, [ 'ch' => 'google', 'cmp' => 'holiday-ads' ], 'ch%0A=bad&md%0A=stolen' );
+		$this->assertStringNotContainsString( '%0A', $url );
+		$this->assertStringNotContainsString( '%0a', $url );
+		$this->assertSame( [ 'ch' => 'google', 'cmp' => 'holiday-ads' ], $this->query_of( wp_sanitize_redirect( $url ) ) );
+	}
+
+	public function test_dropped_keys_are_matched_after_php_key_folding() {
+		// PHP turns "." and " " in query keys into "_" when building $_GET, so a
+		// forwarded click.source.go arrives as the public click_source_go query var, fires
+		// the /go/ handler again on the landing page and loops.
+		$this->assertSame( [], click_source_go_forward_params( 'click.source.go=slug&CLICK.SOURCE.GO=slug&click%20source%20go=slug' ) );
+		$url = click_source_go_redirect_url( $this->dest, $this->args, 'click.source.go=holiday-ads&gclid=keep' );
+		$landing = $this->query_of( $url );
+		$this->assertArrayNotHasKey( 'click_source_go', $landing );
+		$this->assertSame( 'keep', $landing['gclid'] );
+	}
+
 	public function test_oversized_value_is_skipped_not_truncated() {
 		$big    = str_repeat( 'x', CLICK_SOURCE_GO_FORWARD_MAX_VALUE_CHARS + 1 );
 		$exact  = str_repeat( 'y', CLICK_SOURCE_GO_FORWARD_MAX_VALUE_CHARS );

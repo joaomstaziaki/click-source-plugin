@@ -4256,8 +4256,10 @@ function click_source_maybe_handle_go_early() {
  * early plugins_loaded handler and the template_redirect fallback see the
  * same bytes regardless of wp_magic_quotes().
  *
- * Rules: key must match ^[A-Za-z0-9_.\-]{1,64}$ (so `gclid[]` is skipped),
- * attribution keys in CLICK_SOURCE_GO_DROP_PARAMS are skipped (case-insensitive),
+ * Rules: key must match ^[A-Za-z0-9_.\-]{1,64}$ with no trailing newline (so
+ * `gclid[]` and `ch%0A` are skipped), attribution keys in CLICK_SOURCE_GO_DROP_PARAMS
+ * are skipped (case-insensitive, compared after folding `.`/space to `_` the
+ * way PHP builds $_GET, so `click.source.go` is dropped like `click_source_go`),
  * values with control bytes or longer than CLICK_SOURCE_GO_FORWARD_MAX_VALUE_CHARS
  * are skipped rather than truncated (a cut click ID is useless), and the first
  * occurrence of a repeated key wins.
@@ -4282,10 +4284,18 @@ function click_source_go_forward_params( $query ) {
 		$eq    = strpos( $pair, '=' );
 		$key   = urldecode( false === $eq ? $pair : substr( $pair, 0, $eq ) );
 		$value = false === $eq ? '' : urldecode( substr( $pair, $eq + 1 ) );
-		if ( ! preg_match( '/^[A-Za-z0-9_.\-]{1,64}$/', $key ) ) {
+		// /D: "$" must not match before a trailing "\n". Without it "ch\n" passes,
+		// misses the drop list, and wp_sanitize_redirect() strips the %0A so the
+		// landing page sees a plain "ch=" that overrides the link's own value.
+		if ( ! preg_match( '/^[A-Za-z0-9_.\-]{1,64}$/D', $key ) ) {
 			continue;
 		}
-		if ( isset( $out[ $key ] ) || in_array( strtolower( $key ), $drop, true ) ) {
+		// Compare the key the way PHP will spell it in $_GET on the landing page
+		// ("." and " " fold to "_"): "click.source.go" would otherwise be forwarded,
+		// arrive as the public click_source_go query var, re-trigger the /go/ handler
+		// and loop, counting a click per hop.
+		$folded = strtolower( strtr( $key, '. ', '__' ) );
+		if ( isset( $out[ $key ] ) || in_array( $folded, $drop, true ) ) {
 			continue;
 		}
 		if ( strlen( $value ) > CLICK_SOURCE_GO_FORWARD_MAX_VALUE_CHARS || preg_match( '/[\x00-\x1F\x7F]/', $value ) ) {
